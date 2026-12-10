@@ -20,9 +20,38 @@ Usage:
   python3 run_asyn_aa.py --replica 1
   python3 run_asyn_aa.py --replica 1 --maxh 23.5 --ntomp 8
 """
-import argparse, datetime, json, os, re, shutil, subprocess, sys, time
+import argparse, datetime, fcntl, json, os, re, shutil, socket, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def live_mdruns_in(rep):
+    """PIDs of live `gmx mdrun` processes whose cwd is this replica dir.
+
+    The per-replica flock only arbitrates between *runners*. An mdrun that
+    outlived its runner (killed runner, orphaned child) or was started by
+    hand holds no lock, yet it is still appending to prod.* -- so it is
+    looked for directly. Linux /proc scan; returns [] where /proc is absent
+    or the processes belong to another user."""
+    pids, target = [], os.path.realpath(rep)
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            with open(f'/proc/{entry}/cmdline', 'rb') as fh:
+                argv = fh.read().split(b'\0')
+            if b'mdrun' not in argv:
+                continue  # cheap test first; readlink only for mdrun
+            if os.path.realpath(f'/proc/{entry}/cwd') != target:
+                continue
+        except OSError:
+            continue  # vanished meanwhile, or not ours to inspect
+        pids.append(int(entry))
+    return pids
 
 
 def logline(msg):
@@ -44,6 +73,20 @@ def main():
                          'M-site per water -- GROMACS 2026 aborts if asked)')
     ap.add_argument('--cpu', action='store_true',
                     help='CPU-only node: drop all GPU offload flags (nb/pme/bonded/update)')
+    ap.add_argument('--bonded', choices=['auto', 'gpu', 'cpu'], default='auto',
+                    help='bonded-offload flag (default auto: -bonded gpu is '
+                         'unsupported on OpenCL/SYCL builds and can lose '
+                         'throughput for a small solute; keep gpu only if '
+                         'your A/B shows it wins on your build)')
+    ap.add_argument('--pin-offset', type=int, default=0,
+                    help='mdrun -pinoffset: logical core of this replica\'s '
+                         'first thread. The launcher passes gpu_slot*ntomp so '
+                         'co-scheduled replicas never pin the same cores '
+                         '(default 0 made every replica on a node overlap)')
+    ap.add_argument('--cpt', type=float, default=15.0,
+                    help='checkpoint interval in MINUTES of wallclock (the '
+                         'mdp nstcheckpoint key is obsolete/ignored in '
+                         'GROMACS >= 2020; this is the real knob)')
     ap.add_argument('--mpi-launcher', default='',
                     help='e.g. "srun" or "mpirun -np 64" for multi-node CPU runs '
                          '(use with gmx_mpi; launcher is prepended to mdrun)')
@@ -54,10 +97,62 @@ def main():
     state_path = os.path.join(rep, 'state.json')
     if not os.path.isfile(state_path):
         sys.exit(f'[run] {state_path} missing -- run setup_asyn_aa.py first')
-    state = json.load(open(state_path))
+    try:
+        state = json.load(open(state_path))
+    except json.JSONDecodeError:
+        # a kill on the shared filesystem can leave a truncated file; a raw
+        # traceback here used to be the only symptom. Quarantine it so setup
+        # rebuilds every stage idempotently (production still resumes from
+        # prod.cpt, which setup never touches). A dry run must not mutate.
+        if not args.dry_run:
+            try:
+                os.replace(state_path, state_path + '.corrupt')
+            except FileNotFoundError:
+                pass  # a concurrent run quarantined it already
+        sys.exit(f'[run] {state_path} corrupt (truncated?)'
+                 f'{"" if args.dry_run else " -- quarantined as " + state_path + ".corrupt"}'
+                 f'; re-run setup_asyn_aa.py --replica {args.replica} to '
+                 f'rebuild state')
     if not state.get('ions'):
         sys.exit(f'[run] setup incomplete for replica {args.replica} '
                  f'(ions stage not done) -- re-run setup_asyn_aa.py')
+
+    # Cardinal rule, machine-enforced: one writer per replica. Two guards,
+    # because neither covers the other's failure mode:
+    #   1. flock between runners -- released by the kernel when the holder
+    #      dies, so it can never go stale. It needs filesystem support
+    #      (Lustre: mounted with -o flock); where flock is unavailable we say
+    #      so loudly rather than refuse to run.
+    #   2. a scan for a live mdrun in this dir -- catches an orphaned mdrun
+    #      (or a hand-started one), which holds no lock but is appending.
+    if not args.dry_run:
+        lock_path = os.path.join(rep, '.lock')
+        lockf = open(lock_path, 'a')   # 'a': never erase the holder's record
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(f'[run] replica {args.replica} is held by another '
+                     f'run_asyn_aa process -- refusing to run (same run dir + '
+                     f'two appending mdruns = corrupted checkpoint). The lock '
+                     f'releases when that process exits; holder: '
+                     f'{open(lock_path).read().strip() or "(unknown)"}')
+        except OSError as e:
+            print(f'[run] WARNING: cannot flock {lock_path} ({e}) -- this '
+                  f'filesystem does not support it, so the one-writer rule '
+                  f'is NOT machine-enforced here; check for other writers '
+                  f'manually', flush=True)
+        else:
+            lockf.seek(0); lockf.truncate()
+            lockf.write(f'host={socket.gethostname()} pid={os.getpid()} '
+                        f'job={os.environ.get("PBS_JOBID", "-")} '
+                        f'since={datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n')
+            lockf.flush()
+        orphans = live_mdruns_in(rep)
+        if orphans:
+            sys.exit(f'[run] a live mdrun (pid {", ".join(map(str, orphans))}) '
+                     f'is already running in {rep} -- refusing to start a '
+                     f'second writer on the same files. If it is an orphan of '
+                     f'a killed job, kill it first, then re-run to resume')
 
     # topol.top includes the custom FF by relative name; make it resolvable
     # for every grompp below (older state.json may lack ff_parent -> setup
@@ -109,7 +204,7 @@ def main():
                      f'-- see {logf.name}; re-run this script to resume')
 
     gpu_flags = [] if args.cpu else \
-                ['-nb', 'gpu', '-pme', 'gpu', '-bonded', 'gpu'] + \
+                ['-nb', 'gpu', '-pme', 'gpu', '-bonded', args.bonded] + \
                 (['-update', 'gpu'] if args.gpu_update else [])
 
     mpi = args.mpi_launcher.split()
@@ -119,8 +214,18 @@ def main():
     ntmpi = [] if args.mpi_launcher else ['-ntmpi', '1']
 
     def mdrun(deffnm, maxh=None):
+        # -pinoffset/-pinstride: with default pinoffset 0, EVERY mdrun on a
+        # node pinned its first thread to core 0 -- two co-scheduled replicas
+        # ran on identical core sets (measured 2026-12: identical affinity
+        # masks, cross-socket on 2-socket hosts). The launcher maps each GPU
+        # slot to a disjoint contiguous block: offset = slot * ntomp.
+        # -cpt: explicit, because the mdp nstcheckpoint key is silently
+        # ignored by GROMACS >= 2020 and the effective default (15 min
+        # wallclock) is what actually bounds checkpoint loss on a hard kill.
         cmd = mpi + [gmx, 'mdrun', '-deffnm', deffnm] + ntmpi + \
-              ['-ntomp', str(args.ntomp), '-pin', 'on'] + gpu_flags
+              ['-ntomp', str(args.ntomp), '-pin', 'on',
+               '-pinoffset', str(args.pin_offset), '-pinstride', '1',
+               '-cpt', str(args.cpt)] + gpu_flags
         if os.path.isfile(os.path.join(rep, deffnm + '.cpt')):
             cmd += ['-cpi', deffnm + '.cpt', '-append']  # resume in-stage
         if maxh is not None:
@@ -141,10 +246,14 @@ def main():
     if stage_done('em'):
         logline('[run] em done, skipping')
     else:
+        # no -maxwarn outside the ions grompp (setup keeps it there for the
+        # expected pre-neutralization net-charge warning); a blanket maxwarn
+        # silently passes genuine physics warnings at every later stage
         sh([gmx, 'grompp', '-f', 'mdp/minim.mdp', '-c', 'ions.gro',
-            '-p', 'topol.top', '-o', 'em.tpr', '-maxwarn', '1'])
+            '-p', 'topol.top', '-o', 'em.tpr'])
         sh([gmx, 'mdrun', '-deffnm', 'em'] + ntmpi +
-           ['-ntomp', str(args.ntomp)])
+           ['-ntomp', str(args.ntomp), '-pin', 'on',
+            '-pinoffset', str(args.pin_offset), '-pinstride', '1'])
         if not args.dry_run and not os.path.isfile(os.path.join(rep, 'em.gro')):
             sys.exit('[run] em.gro missing after minimization')
         mark_done('em')
@@ -158,7 +267,7 @@ def main():
             logline(f'[run] {name} done, skipping')
             continue
         cmd = [gmx, 'grompp', '-f', f'mdp/{name}.mdp', '-c', conf,
-               '-p', 'topol.top', '-o', f'{name}.tpr', '-maxwarn', '1']
+               '-p', 'topol.top', '-o', f'{name}.tpr']
         if ref:
             cmd += ['-r', ref]
         if os.path.isfile(os.path.join(rep, cpt)):
@@ -234,10 +343,36 @@ def main():
                 f'{target} steps in prod.log -- removing the stale sentinel '
                 f'and resuming')
         os.remove(os.path.join(rep, 'prod.done'))
+    def tpr_nsteps(path):
+        """Authoritative nsteps from a tpr via gmx dump. Detects a tpr built
+        for a SMALLER target (1 ns smoke test, changed --us): resuming from
+        its checkpoint can only advance zero steps, and the zero-progress
+        guard below would kill the replica with an unactionable message.
+        Returns None if undecidable (mid-write, odd version) -- then the
+        zero-progress guard stays the backstop."""
+        try:
+            r = subprocess.run([gmx, 'dump', '-s', path], cwd=rep,
+                               capture_output=True, text=True, timeout=300)
+            m = re.search(r'^\s*nsteps\s*=\s*(-?\d+)', r.stdout, re.M)
+            if m:
+                return int(m.group(1))
+        except Exception:
+            pass
+        return None
+
+    if os.path.isfile(os.path.join(rep, 'prod.tpr')):
+        tpr_steps = tpr_nsteps(os.path.join(rep, 'prod.tpr'))
+        if tpr_steps is not None and tpr_steps < target:
+            # Re-grompp is the documented GROMACS extension procedure: only
+            # nsteps/end-time differ, and prod.cpt (positions, velocities,
+            # RNG state) stays valid -- verified on 2026.2.
+            logline(f'[run] prod.tpr built for {tpr_steps} steps < target '
+                    f'{target} (smoke test or changed --us?) -- re-grompp; '
+                    f'prod.cpt stays valid')
+            os.remove(os.path.join(rep, 'prod.tpr'))
     if not os.path.isfile(os.path.join(rep, 'prod.tpr')):
         sh([gmx, 'grompp', '-f', 'mdp/prod.mdp', '-c', 'npt2.gro',
-            '-t', 'npt2.cpt', '-p', 'topol.top', '-o', 'prod.tpr',
-            '-maxwarn', '1'])
+            '-t', 'npt2.cpt', '-p', 'topol.top', '-o', 'prod.tpr'])
     chunk = 0
     while prod_step() < target:
         before = prod_step()
@@ -256,7 +391,7 @@ def main():
     logline(f'[run] prod target reached: {prod_step()}/{target} steps')
     mark_done('prod')
     hours = (time.time() - t_start) / 3600.0
-    prog(stage='done', walltime_h=round(hours, 2))
+    prog(stage='done', walltime_h=round(hours, 2), steps_done=prod_step())
     logline(f'[run] replica {args.replica} COMPLETE '
             f'({state["prod_us"]} us) in {hours:.1f} h wall')
 

@@ -21,7 +21,9 @@
 #   qsub -v PHASE=run,REPO="$PWD"   submit_asyn_aa.pbs   # production campaign
 #
 # Knobs (qsub -v): REPLICAS=4 | 1-8, US (us per replica), MAXH (chunk hours,
-# default 23.5 < walltime), RETRIES, NTOMP, FF_DIR, GMX_MODULE, ENV_PREFIX.
+# default 23.5 < walltime), RETRIES, NTOMP, FF_DIR, GMX_MODULE, ENV_PREFIX,
+# CLAIM_QUEUE=1 (nodes claim replicas via atomic mkdir instead of static
+# per-node blocks; balances automatically when nodes differ in speed).
 #
 # Scale-out: submit several run jobs with DISJOINT replica ranges, e.g.
 #   qsub -v "PHASE=run,REPLICAS=1-4" submit_asyn_aa.pbs
@@ -66,6 +68,21 @@ REPLICAS="${REPLICAS:-4}"
 US="${US:-1.0}"
 MAXH="${MAXH:-23.5}"
 RETRIES="${RETRIES:-2}"
+CLAIM_QUEUE="${CLAIM_QUEUE:-0}"
+# GPUs per node this job may use. 0 = every GPU visible on the node, which is
+# right only when the scheduler isolates devices (cgroups). On a node with
+# more GPUs than the allocation requests and no isolation, nvidia-smi lists
+# them all and replicas would land on GPUs the job does not own.
+GPUS_PER_NODE="${GPUS_PER_NODE:-0}"
+
+# Job-scoped tag for EVERY cross-node handoff file (.pbsdsh_task_env,
+# .task_*.ok, .hostlock-*, node logs, claims). All these used one fixed path:
+# two concurrently submitted jobs wrote the same env file and a job-A task
+# sourced job-B's REPLICAS (reproduced 2026-12, 2/6 iterations) -- both jobs
+# then ran the SAME replica block, violating the cardinal rule silently.
+JOB_TAG="${PBS_JOBID:-}"       # unset when the script is run interactively
+JOB_TAG="${JOB_TAG%%.*}"       # strip the server suffix: 1234.server -> 1234
+JOB_TAG="${JOB_TAG:-manual}"   # interactive runs: one job at a time
 
 # caches on scratch (batch jobs do not read ~/.bashrc)
 export PIP_CACHE_DIR="$SCRATCH/pipcache" TMPDIR="$SCRATCH/tmp" XDG_CACHE_HOME="$SCRATCH/cache"
@@ -77,8 +94,18 @@ module load "$GMX_MODULE" 2>/dev/null \
     || echo "WARN: 'module load $GMX_MODULE' failed -- relying on PATH"
 cd "$REPO"
 
-# knobs follow the actual allocation
-GPUS="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU' || echo 1)"
+# knobs follow the actual allocation. The original 'grep -c || echo 1'
+# produced "0\n1" when nvidia-smi was absent (grep prints 0 AND the fallback
+# echoes 1): an arithmetic syntax error that killed the script under set -e.
+# Keep the fallback INSIDE the substitution: under 'set -o pipefail' a bare
+# 'grep -c' with zero matches fails the assignment and set -e then exits
+# with no message at all.
+GPUS="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU' || true)"
+GPUS="${GPUS:-0}"
+[ "$GPUS" -lt 1 ] && GPUS=1
+# an explicit GPUS_PER_NODE caps the list; never invent GPUs that are absent
+[ "$GPUS_PER_NODE" -gt 0 ] 2>/dev/null && [ "$GPUS_PER_NODE" -lt "$GPUS" ] \
+    && GPUS="$GPUS_PER_NODE"
 GPU_LIST="$(seq -s, 0 $((GPUS - 1)))"
 NCPU="${NCPUS:-16}"                        # PBS Pro exports NCPUS (total over nodes)
 NODES=1
@@ -122,10 +149,13 @@ if [ "$NODES" -gt 1 ] && [ "$PHASE" != "smoke" ]; then
     # through TM) and logs per node to pbsdsh_node<N>.log (stdout relay of
     # pbsdsh is lossy on some sites -- never rely on it).
     echo "  multi-node: $NODES nodes, one launcher per node (pbsdsh)"
-    echo "  per-node logs: $REPO/pbsdsh_node<N>.log"
+    echo "  per-node logs: $REPO/pbsdsh_node<N>.$JOB_TAG.log"
     # TM tasks inherit only the qsub -v environment, NOT variables exported
-    # at runtime -> hand everything over via a file the task sources.
+    # at runtime -> hand everything over via a file the task sources. The
+    # file name carries JOB_TAG: tasks read PBS_JOBID themselves, so writer
+    # and reader agree on the path without a second handoff channel.
     {
+        printf "JOB_TAG='%s'\n" "$JOB_TAG"
         printf "CONDA_BASE='%s'\n" "$CONDA_BASE"
         printf "ENV_PREFIX='%s'\n" "$ENV_PREFIX"
         printf "GMX_MODULE='%s'\n" "$GMX_MODULE"
@@ -143,13 +173,20 @@ if [ "$NODES" -gt 1 ] && [ "$PHASE" != "smoke" ]; then
         printf "MAXH='%s'\n" "$MAXH"
         printf "PHASE='%s'\n" "$PHASE"
         printf "REPLICAS='%s'\n" "$REPLICAS"
+        printf "CLAIM_QUEUE='%s'\n" "$CLAIM_QUEUE"
+        printf "GPUS_PER_NODE='%s'\n" "$GPUS_PER_NODE"
         printf "REPO='%s'\n" "$REPO"
-    } > "$REPO/.pbsdsh_task_env"
-    rm -f "$REPO"/.task_*.ok
-    rm -rf "$REPO"/.hostlock-*
+    } > "$REPO/.pbsdsh_task_env.$JOB_TAG"
+    rm -f "$REPO"/.task_${JOB_TAG}_*.ok
+    rm -rf "$REPO"/.hostlock-${JOB_TAG}-*
+    rm -f "$REPO"/pbsdsh_node*.${JOB_TAG}.log
+    rm -rf "$REPO/.claims-$JOB_TAG"
     pbsdsh /bin/bash "$REPO/pbsdsh_task.sh"
-    # this pbsdsh exits 0 even when tasks fail -> verify via sentinels
-    n_ok=$(ls "$REPO"/.task_*.ok 2>/dev/null | wc -l)
+    # this pbsdsh exits 0 even when tasks fail -> verify via sentinels.
+    # find, not 'ls|wc': under pipefail, ls with zero matches exits 2 and
+    # set -e would kill the head script HERE -- masking the FATAL message
+    # below with a bare exit code (reproduced 2026-12-10).
+    n_ok=$(find "$REPO" -maxdepth 1 -name ".task_${JOB_TAG}_*.ok" | wc -l)
     if [ "$n_ok" -ne "$NODES" ]; then
         echo "FATAL: only $n_ok/$NODES node tasks completed --" >&2
         echo "       see $REPO/pbsdsh_node<N>.log" >&2

@@ -275,9 +275,15 @@ def collapse(pdb_in, pdb_out, seed, chunk_ps, gb_model, platform_name):
     pdb = app.PDBFile(pdb_in)
     ff = app.ForceField('amber14-all.xml', f'implicit/{gb_model}.xml')
     mod = app.Modeller(pdb.topology, pdb.positions)
-    if not getattr(collapse, '_hydrated', False):
+    # Add hydrogens only when the input lacks them. The old function-
+    # attribute cache (_hydrated) was keyed on nothing: if the FIRST chunk
+    # NaN'd (no output written), every later call re-read the H-less coil
+    # but skipped addHydrogens, failed template matching on all attempts,
+    # and exited with the misleading 'no usable OpenMM platform'. Probe the
+    # topology instead -- correct for every input, no cache to go stale.
+    if not any(a.element is not None and a.element.symbol == 'H'
+               for a in mod.topology.atoms()):
         mod.addHydrogens(ff, pH=7.0)
-        collapse._hydrated = True
     system = ff.createSystem(mod.topology, nonbondedMethod=app.NoCutoff,
                              constraints=app.HBonds)
     errs = []
@@ -376,6 +382,13 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--seed', type=int, required=True,
                     help='per-replica seed (use the replica index)')
+    ap.add_argument('--seq', default=ASYN_SEQ,
+                    help='protein sequence to build (default: human '
+                         'alpha-synuclein). Override when building starts '
+                         'for any other protein -- the sequence used to be '
+                         'hardcoded, so a foreign start.pdb that failed the '
+                         'adopt-check would silently get alpha-synuclein '
+                         'built in its place')
     ap.add_argument('--out', required=True, help='output PDB (compact start)')
     ap.add_argument('--box-nm', type=float, default=16.0,
                     help='target cubic box edge (DESRES protocol: 16 nm = 160 A)')
@@ -420,10 +433,10 @@ def main():
     for k in range(8):
         seed_used = args.seed if k == 0 else args.seed * 1000 + k
         if args.start_mode == 'extended' and k == 0:
-            chain = build_extended(ASYN_SEQ)
+            chain = build_extended(args.seq)
             mode = 'extended'
         else:
-            chain = build_coil(ASYN_SEQ, seed_used)
+            chain = build_coil(args.seq, seed_used)
             mode = 'random coil'
         coil_txt = add_oxt(_pdb_text(chain))
         with open(coil_path, 'w') as f:

@@ -142,7 +142,10 @@ tau-p                   = 5.0
 compressibility         = 4.5e-5
 nstxout-compressed      = {frame_steps}   ; trajectory frame interval
 nstenergy               = 2500            ; 5 ps
-nstcheckpoint           = 250000          ; state.cpt every 0.5 ns
+; checkpointing: run_asyn_aa.py passes -cpt (MINUTES of wallclock) to mdrun;
+; the mdp key nstcheckpoint is obsolete and silently ignored by
+; GROMACS >= 2020, and the effective default (15 min wallclock) is what
+; actually bounds the loss on a hard kill -- not a step count.
 """
 
 
@@ -216,6 +219,18 @@ def main():
     ap.add_argument('--salt-M', type=float, default=0.15)
     ap.add_argument('--us', type=float, default=2.5,
                     help='production length per replica (microseconds)')
+    ap.add_argument('--n-residues', type=int, default=140,
+                    help='expected residue count of the start structure '
+                         '(adopt-check truncation guard; default 140 = '
+                         'alpha-synuclein). Set it when adopting starts for '
+                         'other proteins -- a partial chain "fits" the box '
+                         'trivially and would build a silently shortened '
+                         'protein')
+    ap.add_argument('--seq', default=None,
+                    help='protein sequence for the fallback builder '
+                         '(default: human alpha-synuclein); passed through '
+                         'to build_start.py --seq. Only used when no '
+                         'start.pdb exists to adopt')
     ap.add_argument('--frame-ps', type=float, default=1000.0,
                     help='trajectory frame interval (ps)')
     ap.add_argument('--runs-dir', default=os.path.join(HERE, 'runs'))
@@ -240,14 +255,34 @@ def main():
     mdpdir = os.path.join(rep, 'mdp')
     os.makedirs(mdpdir, exist_ok=True)
     state_path = os.path.join(rep, 'state.json')
-    state = json.load(open(state_path)) if os.path.isfile(state_path) else {}
+    state = {}
+    if os.path.isfile(state_path):
+        try:
+            state = json.load(open(state_path))
+        except json.JSONDecodeError:
+            # kill on the shared FS mid-write leaves a truncated file; a
+            # raw traceback here used to be the only symptom (and the
+            # launcher aborted for ALL replicas). Quarantine and rebuild:
+            # every stage is idempotent (ions re-runs from solv.gro, not
+            # ions.gro), and production still resumes from prod.cpt.
+            os.replace(state_path, state_path + '.corrupt')
+            print(f'[setup] {state_path} corrupt (truncated?) -- quarantined '
+                  f'as {state_path}.corrupt; rebuilding all stages from '
+                  f'scratch')
+            state = {}
     log = open(os.path.join(rep, 'setup.log'), 'a')
 
     def save_state():
         """Persist stage checkpoints after EVERY stage, so a retry after a
-        late failure (e.g. pdb2gmx) does not redo the expensive collapse."""
-        with open(state_path, 'w') as f:
+        late failure (e.g. pdb2gmx) does not redo the expensive collapse.
+        Write-atomic: a plain open(..., 'w') + kill mid-write is exactly how
+        a truncated state.json is born."""
+        tmp = state_path + '.tmp'
+        with open(tmp, 'w') as f:
             json.dump(state, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, state_path)
 
     seed = 1000 + args.replica  # per-replica seed = f(index) only (no string games)
     dt_ps = 0.002
@@ -275,22 +310,37 @@ def main():
             # the box. The residue-count check matters: a NaN crash during
             # PDBFile.writeFile can leave a truncated start.pdb whose
             # partial chain trivially "fits" -- adopting it would build a
-            # silently shortened protein.
+            # silently shortened protein. The expected count comes from a
+            # previous setup's record when present (survives re-runs), else
+            # from --n-residues (default 140 = alpha-synuclein; pass the
+            # real count for other proteins -- the hardcoded 140 used to
+            # reject any foreign start.pdb and silently build alpha-syn in
+            # its place).
+            expected = state.get('n_residues') or args.n_residues
             try:
                 rg0, dmax0, n0 = _ca_span_nm(start_pdb)
             except Exception:
                 rg0, dmax0, n0 = 0.0, None, 0
-            if n0 == 140 and dmax0 is not None and dmax0 < args.box_nm - 2.0:
+            if n0 == expected and dmax0 is not None \
+                    and dmax0 < args.box_nm - 2.0:
                 print(f'[setup] adopting existing start.pdb '
-                      f'(Rg={rg0:.2f} nm, maxDist={dmax0:.2f} nm)')
+                      f'(Rg={rg0:.2f} nm, maxDist={dmax0:.2f} nm, '
+                      f'{n0} residues)')
                 state['build'] = True
+                state['n_residues'] = n0
         if not state.get('build'):
             sh([sys.executable, '-u', os.path.join(HERE, 'build_start.py'),
                 '--seed', str(seed), '--out', start_pdb,
                 '--box-nm', str(args.box_nm), '--platform', args.build_platform,
-                '--max-collapse-ns', str(args.max_collapse_ns)],
+                '--max-collapse-ns', str(args.max_collapse_ns)]
+               + (['--seq', args.seq] if args.seq else []),
                rep, args.dry_run, log)
             state['build'] = True
+            try:
+                _, _, n_built = _ca_span_nm(start_pdb)
+                state['n_residues'] = n_built
+            except Exception:
+                pass  # count is a guard, not a dependency
         save_state()
 
     # ---- stage: pdb2gmx ---------------------------------------------------
@@ -407,6 +457,11 @@ def main():
     if state.get('ions') and os.path.isfile(os.path.join(rep, 'ions.gro')):
         print('[setup] ions: done, skipping')
     else:
+        # -maxwarn 1 is INTENTIONAL here and only here: the system is
+        # net-charged by design until genion neutralizes it, so grompp's
+        # "Ewald electrostatics with net charge" warning is expected.
+        # Every later grompp (em/nvt/npt/prod in run_asyn_aa.py) runs
+        # WITHOUT maxwarn so genuine physics warnings stay loud.
         sh([gmx, 'grompp', '-f', 'mdp/ions.mdp', '-c', 'solv.gro',
             '-p', 'topol.top', '-o', 'ions.tpr', '-maxwarn', '1'],
            rep, args.dry_run, log)

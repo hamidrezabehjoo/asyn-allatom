@@ -28,12 +28,17 @@ disordered protein by swapping the sequence and the start structures.
   stale sentinel says so. (A graceful `-maxh` exit also prints
   `Finished mdrun`; trusting that string silently truncates campaigns.)
 - **Multi-node fan-out without ssh.** One launcher per allocated node via
-  `pbsdsh`, replica blocks split contiguously, one replica per GPU.
-- **Cluster-proof plumbing.** Environment handoff by file (TM scrubs
-  `PATH`/`LD_LIBRARY_PATH`), per-node logs (pbsdsh stdout relay is lossy),
-  per-task sentinels (pbsdsh exits 0 even when every task failed),
-  `place=scatter` + per-host lockfiles (packed chunks get duplicate node
-  ordinals and will race your topology files).
+  `pbsdsh`, one replica per GPU, each pinned to a **disjoint core block**
+  (`-pinoffset = gpu_slot × ntomp`; the default pinoffset 0 made every
+  co-scheduled replica on a node run on the *same* cores). Optional
+  `CLAIM_QUEUE=1`: nodes claim replicas by atomic `mkdir` (work-stealing)
+  instead of static contiguous blocks.
+- **Cluster-proof plumbing.** Environment handoff by **job-scoped** file
+  (TM scrubs `PATH`/`LD_LIBRARY_PATH`; concurrent jobs no longer race on one
+  shared env file), per-node logs, per-task sentinels (pbsdsh exits 0 even
+  when every task failed), `place=scatter` + per-host lockfiles, and a
+  per-replica `flock` that makes the cardinal rule (one writer per replica)
+  machine-enforced.
 - **Fail loud, retry thin.** No silent fallbacks at the setup layer; a
   production chunk that advances zero steps aborts instead of spinning.
 
@@ -80,7 +85,9 @@ qsub -l select=2:ncpus=48:ngpus=2 -l walltime=120:00:00 \
 
 Knobs (all via `qsub -v`): `REPLICAS` (e.g. `4` or `1-8`), `US` (µs per
 replica), `MAXH` (chunk hours, just under walltime), `RETRIES`, `NTOMP`,
-`FF_DIR`, `GMX_MODULE`, `ENV_PREFIX`, `SCRATCH`, `REPO`.
+`FF_DIR`, `GMX_MODULE`, `ENV_PREFIX`, `SCRATCH`, `REPO`, `CLAIM_QUEUE`
+(multi-node work-stealing; claims dir is job-scoped and wiped by the next
+job).
 
 > **Cardinal rule:** never let two jobs share a replica number. Same run
 > directory + same `prod.cpt` + two appending mdruns = corrupted checkpoint.
@@ -125,6 +132,60 @@ Per replica, everything lives in `runs/repNN/`: topology (`topol.top`),
 coordinates, `mdp/`, `state.json`, stage sentinels, `prod.{tpr,cpt,xtc,log,
 gro}`, `run.log` (every command + full output), `progress.json`.
 
+## Multi-GPU and multi-node notes
+
+**One replica per GPU** is the right shape for this system size (ensemble
+throughput beats multi-GPU-per-replica), and each replica runs as one
+thread-MPI rank with `-nb/-pme gpu`. Four things the launcher does that a
+naive "one process per GPU" loop does not:
+
+1. **Disjoint cores per GPU slot.** Every mdrun is started with
+   `-pin on -pinoffset <slot> × ntomp -pinstride 1` (the recipe in the
+   GROMACS manual for more than one mdrun per node). With the default
+   `pinoffset 0`, *every* mdrun on a node pins its first thread to logical
+   core 0, so co-scheduled replicas run on the same cores (measured:
+   identical affinity masks on both replicas).
+   **Verify once on your nodes** — during a 2-replica job:
+   ```bash
+   for p in $(pgrep -f 'mdrun -deffnm prod'); do
+       for t in /proc/$p/task/*; do taskset -cp ${t##*/}; done | sort -u -t: -k2
+   done        # expect two disjoint sets, one per replica
+   ```
+   and A/B one 2-replica chunk against your 64 ns/day reference. If the two
+   sets are not disjoint, or the gain is negative, your node's core
+   numbering (SMT siblings, NUMA) wants a different mapping: pass explicit
+   `--pin-offset` values via `run_asyn_aa.py`.
+2. **Only the GPUs the job owns.** A task uses `CUDA_VISIBLE_DEVICES` when
+   the scheduler sets it; otherwise it lists every GPU on the node (capped by
+   `GPUS_PER_NODE` if you pass it). On a site that does not isolate devices,
+   pass `GPUS_PER_NODE=<ngpus per chunk>`.
+3. **Job-scoped handoff files.** `.pbsdsh_task_env.<JOB_TAG>`,
+   `.task_<JOB_TAG>_<N>.ok`, `.hostlock-<JOB_TAG>-<host>` and the node logs
+   all carry the job id, so two run jobs submitted together cannot read each
+   other's replica range or count each other's sentinels.
+4. **One writer per replica, enforced.** `run_asyn_aa.py` takes a `flock` on
+   `runs/repNN/.lock` and refuses to start if another runner holds it or a
+   live `mdrun` is already working in that directory. `flock` needs
+   filesystem support (Lustre: mounted with `-o flock`); where it is
+   unavailable the runner prints a warning and the cardinal rule is back to
+   operator discipline.
+
+**Optional: `CLAIM_QUEUE=1`.** Nodes claim replicas with atomic `mkdir`
+instead of receiving a static contiguous block, so a slow or failed node
+does not strand its replicas' share of the GPUs. Claims are job-scoped and
+released by the next job (which resumes from `prod.cpt`).
+
+**Not yet done — known limits of the current design**
+
+- **No walltime awareness.** After a `-maxh` chunk ends, the runner
+  immediately starts the next one even if the job has minutes left, so the
+  last partial chunk of every job is killed at the wall (SIGTERM lets mdrun
+  write a final checkpoint, so the loss is small, but the head node's
+  post-run steps never run).
+- **Manual resubmission.** Step 4 of the quickstart is a human loop.
+- **A setup failure stops the whole node's block** (deliberate "fail loud"),
+  which idles that node's GPUs for the rest of the job.
+
 ## Performance reference
 
 Measured on NVIDIA H200 (141 GB), GROMACS 2026.2, 537,716 atoms
@@ -146,8 +207,10 @@ finish together in that span.
 |---|---|
 | grompp/mdrun exit 127 in pbsdsh tasks | TM scrubbed `LD_LIBRARY_PATH` — the env file replays it; check `pbsdsh_node<N>.log` |
 | `[task] FATAL: gmx not found` | module system unreachable from task; `GMX_BIN` fallback failed |
-| topol.top atom count ≫ coordinate file | two writers on one replica (packed chunks or a shared replica number) |
-| replica "done" suspiciously fast | stale `prod.done` — current `run_asyn_aa.py` auto-removes it |
+| topol.top atom count ≫ coordinate file | two writers on one replica — now the per-replica `flock` refuses the second writer instead of corrupting the checkpoint |
+| `replica N is held by another run_asyn_aa process` | the flock caught a genuine second writer; find it with `lsof runs/repNN/.lock` |
+| replica "done" suspiciously fast | stale `prod.done` — auto-removed; a stale `prod.tpr` (smoke test / changed `--us`) is now auto-detected via `gmx dump` and re-grompp'd (`prod.cpt` stays valid) |
+| `state.json corrupt (truncated?)` | kill on the shared FS mid-write — the file is quarantined as `state.json.corrupt`; re-run setup, which rebuilds idempotently |
 | `build_start` NaN on every platform | force-singular start; use inheritance instead |
 
 Deep dive on each: `docs/CLUSTER_NOTES.md`.
